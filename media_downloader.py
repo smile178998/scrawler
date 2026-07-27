@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,53 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+_FFMPEG_CACHE: str | None = None
+
+
+def find_ffmpeg() -> str | None:
+    """Locate ffmpeg binary — PATH, FFMPEG_PATH env, or common Windows install dirs."""
+    global _FFMPEG_CACHE
+    if _FFMPEG_CACHE and Path(_FFMPEG_CACHE).is_file():
+        return _FFMPEG_CACHE
+
+    env_path = os.getenv("FFMPEG_PATH", "").strip().strip('"')
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            _FFMPEG_CACHE = str(p)
+            return _FFMPEG_CACHE
+        if (p / "ffmpeg.exe").is_file():
+            _FFMPEG_CACHE = str(p / "ffmpeg.exe")
+            return _FFMPEG_CACHE
+
+    found = shutil.which("ffmpeg")
+    if found:
+        _FFMPEG_CACHE = found
+        return found
+
+    roots = [
+        Path(r"C:\ffmpeg"),
+        Path(os.getenv("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links",
+        Path(r"C:\Program Files\ffmpeg"),
+        Path(r"C:\tools\ffmpeg"),
+    ]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for candidate in root.rglob("ffmpeg.exe"):
+                if candidate.is_file():
+                    _FFMPEG_CACHE = str(candidate)
+                    return _FFMPEG_CACHE
+        except OSError:
+            continue
+
+    return None
+
+
+def ffmpeg_available() -> bool:
+    return find_ffmpeg() is not None
 
 
 def _safe_name(text: str, max_len: int = 60) -> str:
@@ -147,7 +195,7 @@ def _video_url_score(url: str) -> int:
 
 def _try_ffmpeg_to_mp4(path: Path, log: LogFn) -> Path | None:
     """Remux m4s / mislabeled fragments into a browser-playable MP4."""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         if path.suffix.lower() == ".m4s":
             log("[Download] .m4s needs ffmpeg to play in browser — install ffmpeg")
@@ -234,7 +282,79 @@ def _headers_for(url: str, referer: str = "") -> dict[str, str]:
         headers["Referer"] = "https://www.bilibili.com/"
     elif "vimeo.com" in url:
         headers["Referer"] = "https://vimeo.com/"
+    elif any(h in url for h in ("yhdm.", "lzcdn", "m3u8")) or "imomoe" in url:
+        ref = referer or "https://yhdm.one/"
+        headers["Referer"] = ref
+        headers["Origin"] = ref.split("/vod-play")[0] if "/vod-play" in ref else "https://yhdm.one"
+    if "User-Agent" not in headers:
+        headers["User-Agent"] = DEFAULT_UA
     return headers
+
+
+def _download_m3u8(
+    url: str,
+    dest: Path,
+    headers: dict[str, str],
+    log: LogFn,
+    *,
+    timeout: int = 600,
+) -> Path | None:
+    """Download HLS (m3u8) playlist to MP4 via ffmpeg."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        log(
+            "[Download] m3u8 stream needs ffmpeg — install ffmpeg and add to PATH. "
+            f"Stream URL saved in result: {url[:100]}..."
+        )
+        return None
+
+    url = _normalize_url(url)
+    dest = dest.with_suffix(".mp4")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    header_lines = []
+    for key, value in headers.items():
+        if value:
+            header_lines.append(f"{key}: {value}")
+    header_arg = "\r\n".join(header_lines) + "\r\n" if header_lines else ""
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+    ]
+    if header_arg:
+        cmd.extend(["-headers", header_arg])
+    cmd.extend(
+        [
+            "-i",
+            url,
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+    )
+
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
+        if dest.is_file() and dest.stat().st_size > 0:
+            log(f"[Download] Saved HLS → {dest.name} ({dest.stat().st_size:,} bytes)")
+            return dest
+    except subprocess.TimeoutExpired:
+        log(f"[Download] ffmpeg timed out after {timeout}s")
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", errors="replace")[-400:]
+        log(f"[Download] ffmpeg HLS failed: {err or exc}")
+    except Exception as exc:
+        log(f"[Download] ffmpeg HLS failed: {exc}")
+    if dest.exists():
+        dest.unlink(missing_ok=True)
+    return None
 
 
 def _is_image_bytes(data: bytes) -> bool:
@@ -323,7 +443,7 @@ def _pick_best_stream(streams: list[dict]) -> dict | None:
 def _try_ffmpeg_merge(
     video_path: Path, audio_path: Path, out_path: Path, log: LogFn
 ) -> Path | None:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         log("[Download] ffmpeg not found — video and audio saved separately.")
         return None
@@ -382,6 +502,34 @@ def _download_platform_video(
 
     v_stream = _pick_best_stream(video_streams)
     if not v_stream or not v_stream.get("url"):
+        return []
+
+    stream_url = v_stream["url"]
+    platform = platform_data.get("platform") or ""
+
+    if ".m3u8" in stream_url.lower():
+        ep = platform_data.get("episode")
+        suffix = f"_ep{ep:03d}" if ep else ""
+        name = f"{_safe_name(title, 36)}{suffix}"
+        m3u8_file = _download_m3u8(
+            stream_url,
+            vid_dir / f"{name}.mp4",
+            _headers_for(stream_url, referer),
+            log,
+            timeout=900,
+        )
+        if m3u8_file:
+            return [
+                _entry(
+                    base_dir,
+                    m3u8_file,
+                    stream_url,
+                    type="hls_mp4",
+                    playable=True,
+                    episode=ep,
+                    platform=platform,
+                )
+            ]
         return []
 
     v_file = _download_url(
@@ -476,7 +624,23 @@ def download_media(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     referer = _normalize_url(result.get("url", ""))
-    platform_data = result.get("platform_data") or {}
+    platform_data = dict(result.get("platform_data") or {})
+
+    from media_capture import streams_from_urls
+
+    all_streams = list(platform_data.get("video_streams") or [])
+    seen_stream_urls = {s.get("url") for s in all_streams if s.get("url")}
+    for item in streams_from_urls(result.get("captured_media_urls") or []):
+        if item["url"] not in seen_stream_urls:
+            all_streams.append(item)
+            seen_stream_urls.add(item["url"])
+    for raw_url in result.get("videos") or []:
+        if raw_url and raw_url not in seen_stream_urls and ".m3u8" in raw_url.lower():
+            for item in streams_from_urls([raw_url]):
+                if item["url"] not in seen_stream_urls:
+                    all_streams.append(item)
+                    seen_stream_urls.add(item["url"])
+    platform_data["video_streams"] = all_streams
 
     downloaded_images: list[dict] = []
     for i, raw in enumerate(result.get("images") or [], 1):
@@ -499,15 +663,29 @@ def download_media(
             platform_data, vid_dir, root, title, referer, log
         )
     else:
-        stream_urls = [
-            s.get("url")
-            for s in (platform_data.get("video_streams") or [])
-            if s.get("url")
-        ]
-        all_urls = list(dict.fromkeys((result.get("videos") or []) + stream_urls))
+        all_urls = list(dict.fromkeys(result.get("videos") or []))
         downloaded_videos = _download_generic_videos(
             all_urls, vid_dir, root, referer, log
         )
+        # HLS streams listed in videos[] (e.g. yhdm m3u8) when platform_data has no streams yet
+        m3u8_urls = [
+            u for u in (result.get("videos") or [])
+            if u and ".m3u8" in u.lower() and u not in {d.get("url") for d in downloaded_videos}
+        ]
+        for i, m3u8_url in enumerate(m3u8_urls, 1):
+            ep = platform_data.get("episode")
+            suffix = f"_ep{int(ep):03d}" if ep else f"_{i:02d}"
+            dest = _download_m3u8(
+                m3u8_url,
+                vid_dir / f"{_safe_name(title, 36)}{suffix}.mp4",
+                _headers_for(m3u8_url, referer),
+                log,
+                timeout=900,
+            )
+            if dest:
+                downloaded_videos.append(
+                    _entry(root, dest, m3u8_url, type="hls_mp4", playable=True)
+                )
 
     result["videos"] = _filter_display_videos(result.get("videos") or [], downloaded_videos)
     result["downloads"] = {
