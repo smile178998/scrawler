@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from scraper_core import run_pipeline
 from media_downloader import DOWNLOADS_ROOT, MIME_BY_EXT
+from yhdm_downloader import download_series
+from media_downloader import ffmpeg_available
+from video_platforms.yhdm import match_url as is_yhdm_url
 
 try:
     from dotenv import load_dotenv
@@ -65,8 +68,20 @@ class ScrapeRequest(BaseModel):
     ai_base_url: str = ""
     ai_model: str = ""
     download_media: bool = True
+    download_all_episodes: bool = True
+    from_ep: int = Field(default=0, ge=0)
+    to_ep: int = Field(default=0, ge=0)
+    skip_existing: bool = True
     use_saved_profile: bool = True
     dns_over_https: bool = False
+    engine: Literal["default", "dynamic", "stealthy", "http"] = "default"
+    block_ads: bool = False
+    blocked_domains: str = ""
+    proxy_list: str = ""
+    solve_cloudflare: bool = True
+    network_idle: bool = False
+    max_comment_pages: int = Field(default=100, ge=1, le=500)
+    http_impersonate: str = "chrome"
 
     @field_validator("url")
     @classmethod
@@ -106,21 +121,49 @@ async def health():
     return {
         "status": "ok",
         "version": "1.3.0",
-        "features": [
-            "video_platforms",
-            "wbi_comments",
-            "download_media",
-            "saved_profile",
-            "stealth_fetcher",
-            "dynamic_fetcher",
-            "stealthy_fetcher",
-            "session_manager",
-            "proxy_rotator",
-            "request_blocking",
-            "dns_over_https",
-            "async_fetchers",
-        ],
+        "ffmpeg": ffmpeg_available(),
+        "platforms": {
+            "bilibili": True,
+            "youtube": True,
+            "yhdm": True,
+            "generic": True,
+        },
+        "features": {
+            "video_platforms": True,
+            "yhdm_batch_download": True,
+            "universal_video_download": True,
+            "engines": ["default", "dynamic", "stealthy", "http"],
+            "block_ads": True,
+            "proxy_rotator": True,
+            "dns_over_https": True,
+            "solve_cloudflare": True,
+            "async_fetchers": True,
+        },
     }
+
+
+class YhdmDownloadRequest(BaseModel):
+    url: str = Field(min_length=1)
+    output_name: str = ""
+    from_ep: int = Field(default=0, ge=0)
+    to_ep: int = Field(default=0, ge=0)
+    wait_ms: int = Field(default=6000, ge=2000, le=30000)
+    proxy: str = ""
+    use_chrome: bool = True
+    headless: Literal["auto", "hidden", "visible"] = "auto"
+    dns_over_https: bool = False
+    skip_existing: bool = True
+    use_saved_profile: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def validate_yhdm_url(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("URL is required")
+        if not is_yhdm_url(value):
+            raise ValueError("Not a yhdm.one / 樱花动漫 URL")
+        return value
 
 
 def _normalize_url(url: str) -> str:
@@ -157,9 +200,109 @@ async def scrape(req: ScrapeRequest):
             ai_base_url=req.ai_base_url.strip(),
             ai_model=req.ai_model.strip(),
             download_media=req.download_media,
+            download_all_episodes=req.download_all_episodes,
+            from_ep=req.from_ep,
+            to_ep=req.to_ep,
             use_saved_profile=req.use_saved_profile,
             dns_over_https=req.dns_over_https,
+            engine=req.engine,
+            block_ads=req.block_ads,
+            blocked_domains=req.blocked_domains.strip(),
+            proxy_list=req.proxy_list.strip(),
+            solve_cloudflare=req.solve_cloudflare,
+            network_idle=req.network_idle,
+            max_comment_pages=req.max_comment_pages,
+            http_impersonate=req.http_impersonate.strip() or "chrome",
+            skip_existing=req.skip_existing,
         )
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    async def event_stream():
+        import time
+
+        start = time.monotonic()
+        while thread.is_alive() or not log_q.empty():
+            emitted = False
+            try:
+                while True:
+                    kind, payload = log_q.get_nowait()
+                    emitted = True
+                    data = json.dumps({"type": kind, "data": payload}, ensure_ascii=False)
+                    yield f"data: {data}\n\n"
+                    if kind in ("done", "error"):
+                        return
+            except queue.Empty:
+                pass
+
+            if thread.is_alive() and not emitted:
+                elapsed = int(time.monotonic() - start)
+                ping = json.dumps(
+                    {"type": "ping", "data": {"elapsed": elapsed}},
+                    ensure_ascii=False,
+                )
+                yield f"data: {ping}\n\n"
+                await asyncio.sleep(1.0)
+                continue
+
+            if not thread.is_alive():
+                break
+            await asyncio.sleep(0.05)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _headless_bool(mode: str) -> bool:
+    return mode != "visible"
+
+
+@app.post("/api/yhdm/download")
+async def yhdm_download(req: YhdmDownloadRequest):
+    if not ffmpeg_available():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "ffmpeg is required for m3u8 downloads. "
+                "Install from https://ffmpeg.org/download.html and add to PATH."
+            ),
+        )
+
+    url = _normalize_url(req.url)
+    log_q: queue.Queue = queue.Queue()
+
+    def worker():
+        from media_downloader import _safe_name
+
+        out_dir = DOWNLOADS_ROOT / (
+            _safe_name(req.output_name.strip()) if req.output_name.strip() else "yhdm_series"
+        )
+        try:
+            manifest = download_series(
+                url,
+                output_dir=out_dir,
+                from_ep=req.from_ep,
+                to_ep=req.to_ep,
+                wait_ms=req.wait_ms,
+                use_chrome=req.use_chrome,
+                headless=_headless_bool(req.headless),
+                proxy=req.proxy.strip(),
+                dns_over_https=req.dns_over_https,
+                skip_existing=req.skip_existing,
+                use_saved_profile=req.use_saved_profile,
+                log=lambda msg: log_q.put(("log", msg)),
+            )
+            log_q.put(("done", manifest))
+        except Exception as exc:
+            log_q.put(("error", str(exc)))
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()

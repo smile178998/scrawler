@@ -24,7 +24,8 @@ from video_platforms import (
     merge_platform_result,
 )
 from image_utils import collect_images, filter_images_for_url, pick_og_image, strip_bilibili_resize
-from media_downloader import download_media
+from media_downloader import download_media, _filter_display_videos
+from media_capture import filter_media_urls, inject_captured_urls, setup_media_capture
 from selector_engine import SelectorConfig, enhance_with_auto_selectors
 
 try:
@@ -167,8 +168,11 @@ class FetchConfig:
     max_retries: int = 2
     simulate_human: bool = True
     block_resources: bool = False
+    block_ads: bool = False
+    blocked_domains: list[str] | None = None
     use_saved_profile: bool = True
     dns_over_https: bool = False
+    max_comment_pages: int = 100
 
 
 def _stealth_init_script(languages: list[str], navigator_platform: str) -> str:
@@ -615,7 +619,12 @@ def _create_context(
     return ctx
 
 
-def _extract_page_data(page: Page, url: str, log: LogFn | None = None) -> dict:
+def _extract_page_data(
+    page: Page,
+    url: str,
+    log: LogFn | None = None,
+    max_comment_pages: int = 100,
+) -> dict:
     html = page.content()
     title = page.title()
     inner = page.evaluate("document.body ? document.body.innerText : ''")
@@ -631,8 +640,9 @@ def _extract_page_data(page: Page, url: str, log: LogFn | None = None) -> dict:
                 const s = el.src || '';
                 if (s && (s.includes('video') || s.includes('player') ||
                           s.includes('embed') || s.includes('youtube') ||
-                          s.includes('bilibili') || s.includes('vimeo'))) {
-                    vids.push(s);
+                          s.includes('bilibili') || s.includes('vimeo') ||
+                          s.includes('.m3u8'))) {
+                    if (!s.includes('_player_x_/')) vids.push(s);
                 }
             });
             return [...new Set(vids.filter(Boolean))];
@@ -650,7 +660,9 @@ def _extract_page_data(page: Page, url: str, log: LogFn | None = None) -> dict:
     platform = detect_video_platform(url)
     if platform:
         log_fn = log or (lambda _msg: None)
-        payload = extract_platform_data(page, url, log_fn)
+        payload = extract_platform_data(
+            page, url, log_fn, max_comment_pages=max_comment_pages
+        )
         if payload:
             data["platform_data"] = payload
             if payload.get("title"):
@@ -668,12 +680,39 @@ def _fetch_on_page(
 ) -> dict:
     if HAS_STEALTH:
         _stealth.apply_stealth_sync(page)
-    if cfg.block_resources:
+    if cfg.block_resources or cfg.block_ads or cfg.blocked_domains:
+        if cfg.block_ads or cfg.blocked_domains:
+            from request_blocking import apply_request_blocking
+
+            apply_request_blocking(
+                page,
+                disable_resources=cfg.block_resources,
+                blocked_domains=cfg.blocked_domains,
+                block_ads=cfg.block_ads,
+            )
+            if cfg.block_ads:
+                log("[Browser] Ad/tracker blocking enabled (~3500 domains).")
+        elif cfg.block_resources:
+            _setup_resource_blocking(page)
+            log("[Browser] Blocking images/fonts/styles for faster load.")
+    elif cfg.block_resources:
         _setup_resource_blocking(page)
         log("[Browser] Blocking images/fonts/styles for faster load.")
 
+    captured_media = setup_media_capture(page)
+
     log(f"[Browser] Navigating to {cfg.url} ...")
     _goto_page(page, cfg.url, log)
+
+    if detect_video_platform(cfg.url) == "yhdm":
+        try:
+            page.wait_for_selector(
+                "iframe[src*='_player_x_'], iframe[src*='.m3u8']",
+                timeout=20_000,
+            )
+            log("[Video:yhdm] Player iframe loaded.")
+        except Exception:
+            log("[Video:yhdm] Player iframe slow — continuing anyway.")
 
     try:
         page.wait_for_load_state("networkidle", timeout=15_000)
@@ -706,6 +745,12 @@ def _fetch_on_page(
         log(f"[Video:{platform}] Parser missed data — waiting extra 4s and retrying ...")
         page.wait_for_timeout(4000)
         data = _extract_page_data(page, cfg.url, log)
+
+    data["captured_media_urls"] = filter_media_urls(captured_media)
+    if data["captured_media_urls"]:
+        log(f"[Video] Network capture: {len(data['captured_media_urls'])} media URL(s)")
+        inject_captured_urls(page, data["captured_media_urls"])
+
     log(f"[Browser] Done. Title: {data['title']!r}")
     return data
 
@@ -818,6 +863,22 @@ def browser_fetch(
 
     from doh import resolve_dns_over_https
 
+    engine = str(kwargs.get("engine", "default")).strip().lower()
+    if engine in ("dynamic", "stealthy", "http"):
+        from engine_bridge import fetch_with_engine
+
+        log(f"[Browser] Engine mode: {engine}")
+        return fetch_with_engine(
+            url, engine, log, cookie=cookie, scroll=scroll, wait_ms=wait_ms, **kwargs
+        )
+
+    blocked_raw = str(kwargs.get("blocked_domains", "")).strip()
+    blocked_domains = [
+        d.strip().lower()
+        for d in blocked_raw.replace(",", "\n").splitlines()
+        if d.strip()
+    ] or None
+
     cfg = FetchConfig(
         url=url,
         wait_ms=wait_ms,
@@ -829,8 +890,11 @@ def browser_fetch(
         max_retries=int(kwargs.get("max_retries", 2)),
         simulate_human=bool(kwargs.get("simulate_human", True)),
         block_resources=bool(kwargs.get("block_resources", False)),
+        block_ads=bool(kwargs.get("block_ads", False)),
+        blocked_domains=blocked_domains,
         use_saved_profile=bool(kwargs.get("use_saved_profile", True)),
         dns_over_https=resolve_dns_over_https(kwargs.get("dns_over_https")),
+        max_comment_pages=int(kwargs.get("max_comment_pages", 100) or 100),
     )
 
     if HAS_STEALTH:
@@ -1136,9 +1200,62 @@ def run_pipeline(
                 raw, result, text_sel, comment_sel, selector_cfg, parse_content, log
             )
 
+        from video_auto_downloader import enrich_video_sources, ensure_videos_downloaded
+
+        result = enrich_video_sources(raw, result, url)
+
         if kwargs.get("download_media", True):
             log("[Download] Saving images and videos to disk ...")
             result = download_media(result, log)
+
+            if is_video_platform_url(url):
+                result = ensure_videos_downloaded(
+                    result,
+                    log,
+                    url=url,
+                    proxy=str(kwargs.get("proxy", "")).strip(),
+                    use_chrome=bool(kwargs.get("use_chrome", True)),
+                    headless=str(kwargs.get("headless", "auto")),
+                    use_saved_profile=bool(kwargs.get("use_saved_profile", True)),
+                    dns_over_https=bool(kwargs.get("dns_over_https", False)),
+                    cookie=(cookie or "").strip(),
+                    wait_ms=int(wait_ms),
+                )
+
+            from episode_downloader import download_all_episodes, needs_batch_download
+
+            if kwargs.get("download_all_episodes", True) and needs_batch_download(result):
+                log("[Download] Multi-episode / multi-part series — auto-downloading all …")
+                extra_videos = download_all_episodes(
+                    result,
+                    log,
+                    proxy=str(kwargs.get("proxy", "")).strip(),
+                    use_chrome=bool(kwargs.get("use_chrome", True)),
+                    headless=str(kwargs.get("headless", "auto")),
+                    use_saved_profile=bool(kwargs.get("use_saved_profile", True)),
+                    dns_over_https=bool(kwargs.get("dns_over_https", False)),
+                    cookie=(cookie or "").strip(),
+                    wait_ms=int(wait_ms),
+                    skip_existing=bool(kwargs.get("skip_existing", True)),
+                    from_ep=int(kwargs.get("from_ep", 0) or 0),
+                    to_ep=int(kwargs.get("to_ep", 0) or 0),
+                )
+                if extra_videos:
+                    dl = result.setdefault("downloads", {})
+                    existing = list(dl.get("videos") or [])
+                    seen = {v.get("web_path") for v in existing if v.get("web_path")}
+                    for entry in extra_videos:
+                        wp = entry.get("web_path")
+                        if wp and wp not in seen:
+                            existing.append(entry)
+                            seen.add(wp)
+                    dl["videos"] = existing
+                    result["videos"] = _filter_display_videos(
+                        result.get("videos") or [], existing
+                    )
+                    log(
+                        f"[Download] Batch complete — {len(existing)} video file(s) total"
+                    )
 
         if warnings:
             result["warnings"] = warnings

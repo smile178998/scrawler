@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import Page
 
-from video_platforms import bilibili, generic
+from video_platforms import bilibili, generic, yhdm
 
 LogFn = Callable[[str], None]
 ExtractFn = Callable[[Page, str, LogFn], dict | None]
@@ -30,6 +30,12 @@ VIDEO_PLATFORMS: dict[str, PlatformHandler] = {
         match=bilibili.match_url,
         extract=bilibili.extract,
         priority=100,
+    ),
+    "yhdm": PlatformHandler(
+        name="yhdm",
+        match=yhdm.match_url,
+        extract=yhdm.extract,
+        priority=90,
     ),
     "youtube": PlatformHandler(
         name="youtube",

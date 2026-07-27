@@ -26,7 +26,9 @@ __all__ = [
 ]
 
 
-def extract_platform_data(page: Page, url: str, log: LogFn) -> dict | None:
+def extract_platform_data(
+    page: Page, url: str, log: LogFn, max_comment_pages: int = 100
+) -> dict | None:
     """Run the best-matching platform extractor for *url*."""
     platform = detect_video_platform(url)
     if not platform:
@@ -34,7 +36,10 @@ def extract_platform_data(page: Page, url: str, log: LogFn) -> dict | None:
 
     handler = VIDEO_PLATFORMS[platform]
     log(f"[Video:{platform}] Detected — extracting metadata and streams ...")
-    payload = handler.extract(page, url, log)
+    if platform == "bilibili":
+        payload = handler.extract(page, url, log, max_comment_pages=max_comment_pages)
+    else:
+        payload = handler.extract(page, url, log)
     if not payload:
         return None
 

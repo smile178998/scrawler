@@ -142,6 +142,52 @@ _GENERIC_EXTRACT_JS = r"""
     });
     out.video_streams.sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
     out.audio_streams.sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+
+    (window.__captured_media_urls || []).forEach((u) => addStream(u, "network", 0, ""));
+
+    if (platform === "tiktok") {
+        try {
+            const sigi = window.__UNIVERSAL_DATA_FOR_REHYDRATION__ || window.SIGI_STATE || {};
+            const walk = (node) => {
+                if (!node || typeof node !== "object") return;
+                if (node.playAddr) addStream(node.playAddr, "tiktok", 0, "video/mp4");
+                if (node.downloadAddr) addStream(node.downloadAddr, "tiktok-dl", 0, "video/mp4");
+                if (Array.isArray(node)) node.forEach(walk);
+                else Object.values(node).forEach(walk);
+            };
+            walk(sigi);
+        } catch (_) {}
+    }
+
+    if (platform === "douyin") {
+        try {
+            const render = window.__RENDER_DATA__ || window.__INIT_PROPS__ || {};
+            const walk = (node) => {
+                if (!node || typeof node !== "object") return;
+                const url = node.play_addr?.url_list?.[0] || node.download_addr?.url_list?.[0];
+                if (url) addStream(url, "douyin", 0, "video/mp4");
+                if (Array.isArray(node)) node.forEach(walk);
+                else Object.values(node).forEach(walk);
+            };
+            walk(render);
+        } catch (_) {}
+    }
+
+    if (platform === "vimeo") {
+        try {
+            const config = window.vimeo?.clip_page_config || window.playerConfig || {};
+            const files = config.request?.files || config.clip?.files || {};
+            (files.progressive || []).forEach((f) => {
+                if (f.url) addStream(f.url, f.quality || "vimeo", f.width || 0, "video/mp4");
+            });
+            if (files.hls?.cdns) {
+                Object.values(files.hls.cdns).forEach((cdn) => {
+                    if (cdn && cdn.url) addStream(cdn.url, "hls", 0, "application/vnd.apple.mpegurl");
+                });
+            }
+        } catch (_) {}
+    }
+
     return out;
 }
 """
